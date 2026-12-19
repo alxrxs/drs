@@ -407,3 +407,95 @@ def test_the_hello_set_up_id_token_names_the_account(drs):
     c.enrol(str(user.guid))
     claims = _claims(c.setup_tokens["id_token"])
     assert (claims["name"], claims["given_name"], claims["family_name"]) == ("Hello1", "Hello1", "Tester")
+
+
+class FakeCertificate:
+    """Stands in for clientcert.CertificateFactor: b"good" proves the user."""
+
+    def check(self, der, upn):
+        return (True, "") if der == b"good" else (False, "names another user")
+
+
+def _to_second_factor(c):
+    query = {"response_type": "code", "client_id": DRS_CLIENT_ID, "redirect_uri": DRS_REDIRECT_URI,
+             "amr_values": "ngcmfa", "response_mode": "form_post"}
+    return c.s.authorize(query, c.session_signed({"iat": int(time.time())}))
+
+
+def _with_certificate(drs):
+    s, directory, kc = drs
+    s.certificate = FakeCertificate()
+    s.c.certificate_port = 49443
+    return s, directory, kc
+
+
+def _signed_in_client(drs, name="LAB-W11"):
+    s, directory, kc = drs
+    user = directory.add_user("hello1", True)
+    c = Client(drs, name)
+    c.join(name)
+    c.prt("hello1@lab.test", "pw-hello1")
+    return c, str(user.guid)
+
+
+def _state(url):
+    return urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)["state"][0]
+
+
+def test_the_users_certificate_is_the_second_factor(drs):
+    s, directory, kc = _with_certificate(drs)
+    c, guid = _signed_in_client(drs)
+    url = _to_second_factor(c)
+    assert url.startswith("https://drs.lab.test:49443/adfs/drs/certificate?state=")
+    kind, page = s.certificate_step({"state": _state(url)}, b"good")
+    assert kind == "page" and DRS_REDIRECT_URI.lower() in page
+    code = re.search(r'name="code" value="([^"]+)"', page).group(1)
+    status, tokens = s.token({"grant_type": "authorization_code", "code": code,
+                              "client_id": DRS_CLIENT_ID, "redirect_uri": DRS_REDIRECT_URI})
+    assert status == 200 and tokens["access_token"]
+    assert not hasattr(kc, "state"), "Keycloak was asked"
+
+
+@pytest.mark.parametrize("presented", [None, b"another user's"])
+def test_without_a_usable_certificate_keycloak_is_asked(drs, presented):
+    s, directory, kc = _with_certificate(drs)
+    c, guid = _signed_in_client(drs)
+    url = _to_second_factor(c)
+    kind, target = s.certificate_step({"state": _state(url)}, presented)
+    assert kind == "redirect" and target.startswith("https://sso.lab.test/auth?")
+    assert kc.state == _state(url) and kc.hint == "hello1@lab.test"
+    kc.next_guid = guid
+    assert DRS_REDIRECT_URI.lower() in s.callback({"state": kc.state, "code": "kc-code"})
+
+
+def test_the_certificate_step_needs_drs_own_state(drs):
+    s, directory, kc = _with_certificate(drs)
+    with pytest.raises(Refused) as e:
+        s.certificate_step({"state": "forged"}, b"good")
+    assert e.value.status == 400
+
+
+def test_a_renewal_keeps_the_session_key_windows_signs_with(drs):
+    """After Hello set-up Windows renews its PRT, then goes on signing with the
+    session key it already holds: the renewed PRT must carry that same key."""
+    s, directory, kc = drs
+    c, guid = _signed_in_client(drs)
+    first_key = c.session_key
+    c.prt(renew=c.prt_token)
+    assert c.session_key == first_key
+    # A session-signed /authorize with the renewed PRT, signed with the old key.
+    c.session_key = first_key
+    assert _to_second_factor(c).startswith("https://sso.lab.test/auth?")
+
+
+def test_a_session_signed_renewal_keeps_the_session_key_too(drs):
+    s, directory, kc = drs
+    c, guid = _signed_in_client(drs)
+    first_key = c.session_key
+    status, body = s.token({"grant_type": "urn:ietf:params:oauth:grant-type:jwt-bearer",
+                            "request": c.session_signed({"grant_type": "refresh_token",
+                                                         "client_id": "38aa3b87-a06d-4817-b275-7a316988d93b"})})
+    assert status == 200
+    c.prt_token = body["refresh_token"]
+    assert _to_second_factor(c).startswith("https://sso.lab.test/auth?")
+    assert c.session_key == first_key

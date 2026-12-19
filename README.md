@@ -6,14 +6,14 @@ drs is a small Python service that does the one job AD FS does in a Hello for Bu
 
 - **No AD FS, no Entra ID, no cloud.** PIN and biometric sign-in are checked by your own domain controllers.
 - **Windows Server or Samba DCs**, with or without AD CS.
-- **Keycloak** provides the second factor when a user sets up Hello.
+- **The second factor** at Hello set-up is the user's certificate from your CA, as with AD FS, or a one-time code at **Keycloak** when the PC presents none.
 - **Drop-in for AD FS:** drs answers on AD FS's own URLs, so PCs already registered with AD FS keep working.
 
 ## How it works
 
 ```
  Windows 11 PC ──HTTPS──▶ drs ──LDAPS──▶ Active Directory (Windows or Samba DCs)
-       │                   └───OIDC──▶ Keycloak (second factor, at Hello set-up)
+       │                   └───OIDC──▶ Keycloak (second factor when no user certificate)
        └── Kerberos PKINIT, every PIN sign-in ──▶ domain controller
 ```
 
@@ -21,7 +21,7 @@ Hello key trust has two halves, and only one ever needed AD FS. **Signing in** i
 
 1. **Once per PC**, after the domain join: drs checks the computer's Kerberos ticket and registers it as a device.
 2. **At every sign-in:** drs checks the user's password or Hello key and issues the token Windows needs.
-3. **Once per user and PC**, at Hello set-up: drs sends the user to Keycloak for the second factor, then writes their new key to AD.
+3. **Once per user and PC**, at Hello set-up: drs asks for the second factor, then writes the new key to AD. The Hello window first goes to drs's certificate port (49443, as with AD FS), where the user's certificate from your CA passes silently; a PC that presents none goes on to Keycloak for a one-time code.
 
 From then on, PIN sign-in goes straight to the domain controller, online or offline.
 
@@ -70,12 +70,14 @@ git clone https://github.com/alxrxs/drs && cd drs
 sudo deploy/install.sh example adfs.example.test
 ```
 
-Copy in the files it lists (the TLS certificate and key, the AD CA, the keytab, the LDAP password and the Keycloak secret), set the `[ldap]` and `[keycloak]` values in `/etc/drs/example.toml` (every setting is explained in [drs.example.toml](drs.example.toml)), and start it:
+Copy in the files it lists (the TLS certificate and key, the AD CA, the keytab, the LDAP password and the Keycloak secret, and for the certificate factor the PEM bundle of the CA that issues your user certificates), set the `[ldap]` and `[keycloak]` values in `/etc/drs/example.toml` (every setting is explained in [drs.example.toml](drs.example.toml)), and start it:
 
 ```sh
 sudo systemctl enable --now drs@example
 sudo runuser -u drs -- python3 /opt/drs/deploy/check-directory.py /etc/drs/example.toml alice@example.test PC1$
 ```
+
+**The certificate factor** is the `[certificate]` section: drs then also listens on port 49443. A user certificate passes when it chains to the configured CA, is for client authentication, names the enrolling user in its UPN (as AD CS user certificates do) and is not revoked according to the CA's HTTP CRLs, base and delta; anything else, an unreachable CRL included, falls back to Keycloak. Leave the section out for Keycloak only.
 
 **4. Turn it on for your PCs**, by Group Policy: *Use Windows Hello for Business* on, *Use a hardware security device* on, certificate trust and cloud trust off (that makes it key trust), and *Register domain joined computers as devices* on. Point the DNS name at drs. At the next sign-in, PCs register and users are asked to set up Hello.
 

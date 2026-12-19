@@ -41,6 +41,11 @@ class Config:
     keycloak_max_age: int = 120
     # The CA Keycloak's TLS certificate chains to; empty: the system trust store.
     keycloak_ca_file: str = ""
+    # The certificate second factor: the port of the listener that asks for a
+    # client certificate (0: none, Keycloak only), and the PEM bundle of the CAs
+    # whose user certificates are accepted there.
+    certificate_port: int = 0
+    certificate_ca_file: str = ""
 
     @property
     def resource(self):

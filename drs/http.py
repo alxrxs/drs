@@ -8,6 +8,7 @@ import json
 import logging
 import ssl
 import sys
+import threading
 import time
 import urllib.parse
 import uuid
@@ -197,6 +198,18 @@ RSTR = ('<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" xmlns:a="
         '</t:RequestSecurityTokenResponse></s:Body></s:Envelope>')
 
 
+class CertificateHandler(Handler):
+    """The certificate listener: only the certificate step of /authorize."""
+
+    def _route(self, method):
+        if method == "GET" and self._path() == "/adfs/drs/certificate":
+            kind, value = self.service.certificate_step(self._query(), self.connection.getpeercert(binary_form=True))
+            if kind == "page":
+                return self._send(200, value, "text/html; charset=utf-8")
+            return self._send(302, b"", "text/html", [("Location", value)])
+        raise Refused(404, "not_found", "no such endpoint")
+
+
 class Server(ThreadingHTTPServer):
     daemon_threads = True
 
@@ -210,15 +223,36 @@ class Server(ThreadingHTTPServer):
             super().handle_error(request, client_address)
 
 
-def serve(config, service, kerberos):
-    Handler.service, Handler.kerberos = service, kerberos
-    httpd = Server((config.listen, config.port), Handler)
+def _tls(config):
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.minimum_version = ssl.TLSVersion.TLSv1_2
     ctx.load_cert_chain(config.tls_cert, config.tls_key)
-    # Never ask for a client certificate: Windows' registration client aborts
-    # any handshake that does (WinHTTP 0x80072f0c, CLIENT_AUTH_CERT_NEEDED). So
-    # DELETE, which proves the device by its certificate, is refused here.
+    return ctx
+
+
+def certificate_server(config):
+    """The certificate listener, on its own port as AD FS's 49443: only the
+    Hello web view comes here. A client certificate is asked for, not required,
+    so a PC without one still reaches the Keycloak fallback; one the TLS layer
+    cannot verify (another CA's, expired) ends the handshake, as at AD FS."""
+    ctx = _tls(config)
+    ctx.verify_mode = ssl.CERT_OPTIONAL
+    ctx.load_verify_locations(config.certificate_ca_file)
+    server = Server((config.listen, config.certificate_port), CertificateHandler)
+    server.socket = ctx.wrap_socket(server.socket, server_side=True)
+    return server
+
+
+def serve(config, service, kerberos):
+    Handler.service, Handler.kerberos = service, kerberos
+    if config.certificate_port:
+        threading.Thread(target=certificate_server(config).serve_forever, daemon=True).start()
+        log.info("event=start port=%d role=certificate", config.certificate_port)
+    httpd = Server((config.listen, config.port), Handler)
+    ctx = _tls(config)
+    # Never ask for a client certificate here: Windows' registration client
+    # aborts any handshake that does (WinHTTP 0x80072f0c, CLIENT_AUTH_CERT_NEEDED).
+    # So DELETE, which proves the device by its certificate, is refused here.
     ctx.verify_mode = ssl.CERT_NONE
     httpd.socket = ctx.wrap_socket(httpd.socket, server_side=True)
     log.info("event=start host=%s port=%d resource=%s", config.host, config.port, config.resource)

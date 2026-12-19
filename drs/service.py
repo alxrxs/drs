@@ -12,6 +12,9 @@ against Server 2025 AD FS; see FINDINGS.md):
      -> interaction_required -> /authorize (the web view, carrying the PRT in
      x-ms-RefreshTokenCredential) -> second factor -> code -> token -> the
      ngcmfa access token -> POST /EnrollmentServer/key/
+The second factor is the user's certificate on the certificate listener when
+one is configured, as AD FS asks for it on its port 49443, and Keycloak when no
+certificate proves the user (or none is configured).
 """
 import base64
 import datetime
@@ -61,7 +64,7 @@ class Refused(Exception):
 
 
 class Service:
-    def __init__(self, config, directory, issuer, signer, signing_cert, sealer, keycloak):
+    def __init__(self, config, directory, issuer, signer, signing_cert, sealer, keycloak, certificate=None):
         self.c = config
         self.dir = directory
         self.issuer = issuer
@@ -69,6 +72,9 @@ class Service:
         self.signing_cert = signing_cert
         self.sealer = sealer
         self.keycloak = keycloak
+        # The certificate second factor (clientcert.CertificateFactor), tried
+        # before Keycloak when configured; None: Keycloak only.
+        self.certificate = certificate
         self._used = {}
         self._used_lock = threading.Lock()
 
@@ -240,14 +246,18 @@ class Service:
         else:
             auth_time, mfa = now, now if grant == JWT_BEARER else None
         return self._issue_prt(user, device, grant, claims.get("client_id", BROKER_CLIENT_ID),
-                               claims.get("request_nonce"), auth_time, mfa)
+                               claims.get("request_nonce"), auth_time, mfa,
+                               renews=old if grant == "refresh_token" else None)
 
-    def _issue_prt(self, user, device, grant, client_id, nonce, auth_time, mfa):
-        """A new PRT and its session key, wrapped to the device's transport key."""
+    def _issue_prt(self, user, device, grant, client_id, nonce, auth_time, mfa, renews=None):
+        """A PRT and its session key, wrapped to the device's transport key. A
+        renewal (`renews`: the PRT it replaces) keeps that PRT's session key:
+        Windows goes on signing with the key it holds, so a new one would leave
+        every later session-signed request unverifiable."""
         transport = device.transport_key()
         if transport is None:
             raise Refused(400, "invalid_grant", "the device holds no transport key")
-        session_key = os.urandom(32)
+        session_key = base64.b64decode(renews["sk"]) if renews else os.urandom(32)
         prt = self.sealer.seal("prt", {"upn": user.upn, "sid": user.sid, "guid": str(user.guid),
                                        "device": str(device.device_id),
                                        "at": auth_time, "mfa": mfa,
@@ -305,7 +315,7 @@ class Service:
             if device is None or not device.enabled or user is None:
                 raise Refused(400, "invalid_grant", "the PRT's device or user no longer exists")
             return 200, self._issue_prt(user, device, "refresh_token", client_id, claims.get("request_nonce"),
-                                        prt.get("at", int(time.time())), prt.get("mfa"))
+                                        prt.get("at", int(time.time())), prt.get("mfa"), renews=prt)
         if client_id not in (BROKER_CLIENT_ID, DRS_CLIENT_ID):
             raise Refused(400, "invalid_client", "MSIS9607: The 'client_id' parameter in the request is invalid. "
                                                  "No registered client is found with this identifier.")
@@ -327,11 +337,12 @@ class Service:
         except SealError as e:
             raise Refused(400, "invalid_grant", str(e)) from e
 
-    # --- /authorize: the second factor at Keycloak --------------------------------
+    # --- /authorize: the second factor, a certificate or else Keycloak -------------
 
     def authorize(self, query, prt_cookie):
         """The Hello web view: who it is comes from the PRT it carries, never from a
-        parameter; the second factor is Keycloak's. Returns the Keycloak URL."""
+        parameter. Returns where its second factor is asked for: the certificate
+        listener when one is configured (it falls back to Keycloak), else Keycloak."""
         if query.get("client_id") != DRS_CLIENT_ID or query.get("redirect_uri") != DRS_REDIRECT_URI:
             raise Refused(400, "invalid_request", "only the Windows DRS client is served")
         if not prt_cookie or prt_cookie == "NA":
@@ -347,24 +358,55 @@ class Service:
         nonce = secrets.token_urlsafe(24)
         state = self.sealer.seal("state", {"upn": prt["upn"], "sid": prt["sid"], "guid": prt["guid"],
                                            "device": prt["device"], "v": verifier, "n": nonce}, STATE_TTL)
+        if self.certificate is not None:
+            log.info("event=authorize user=%s device=%s outcome=to_certificate", prt["upn"], prt["device"])
+            return f"{self._certificate_base()}/adfs/drs/certificate?" + urllib.parse.urlencode({"state": state})
         log.info("event=authorize user=%s device=%s outcome=to_keycloak", prt["upn"], prt["device"])
         return self.keycloak.authorization_url(state, nonce, verifier, prt["upn"], self._callback_uri())
+
+    def certificate_step(self, query, peer_der):
+        """On the certificate listener: a certificate proving the enrolling user
+        is the second factor, and the web view gets its code at once. Without one,
+        or with one that fails a check, it goes on to Keycloak instead. Returns
+        ("page", html) or ("redirect", url)."""
+        state = self._open_state(query)
+        if peer_der:
+            ok, reason = self.certificate.check(peer_der, state["upn"])
+            if ok:
+                log.info("event=second_factor user=%s device=%s outcome=passed method=certificate",
+                         state["upn"], state["device"])
+                return "page", self._code_page(state)
+            log.info("event=second_factor user=%s device=%s outcome=to_keycloak method=certificate reason=%s",
+                     state["upn"], state["device"], reason.replace(" ", "_"))
+        else:
+            log.info("event=second_factor user=%s device=%s outcome=to_keycloak method=certificate reason=none_presented",
+                     state["upn"], state["device"])
+        return "redirect", self.keycloak.authorization_url(query["state"], state["n"], state["v"], state["upn"],
+                                                           self._callback_uri())
 
     def callback(self, query):
         """Back from Keycloak: check the second factor, then hand the web view an
         authorization code for the DRS token, as a form post to its redirect URI."""
-        try:
-            state = self.sealer.open("state", query.get("state", ""))
-        except SealError as e:
-            raise Refused(400, "invalid_request", str(e)) from e
+        state = self._open_state(query)
         if query.get("error"):
             raise Refused(401, "access_denied", f"Keycloak: {query['error']}")
         claims = self.keycloak.redeem(query.get("code", ""), state["v"], self._callback_uri())
         self.keycloak.check(claims, state["n"], state["guid"])
+        log.info("event=second_factor user=%s device=%s outcome=passed method=keycloak acr=%s",
+                 state["upn"], state["device"], claims.get("acr"))
+        return self._code_page(state)
+
+    def _open_state(self, query):
+        try:
+            return self.sealer.open("state", query.get("state", ""))
+        except SealError as e:
+            raise Refused(400, "invalid_request", str(e)) from e
+
+    def _code_page(self, state):
+        """The second factor passed: the web view's authorization code for the DRS
+        token, as the form post to its redirect URI that AD FS sends."""
         code = self.sealer.seal("code", {k: state[k] for k in ("upn", "sid", "guid", "device")}
                                 | {"jti": secrets.token_urlsafe(12), "mfa": int(time.time())}, CODE_TTL)
-        log.info("event=second_factor user=%s device=%s outcome=passed acr=%s", state["upn"], state["device"],
-                 claims.get("acr"))
         return (f'<html><head><title>Working...</title></head><body><form method="POST" name="hiddenform" '
                 f'action="{html.escape(DRS_REDIRECT_URI.lower())}"><input type="hidden" name="code" '
                 f'value="{html.escape(code)}" /><noscript><p>Script is disabled. Click Submit to continue.</p>'
@@ -475,6 +517,9 @@ class Service:
 
     def _callback_uri(self):
         return f"{self.c.base_url}/adfs/drs/keycloak"
+
+    def _certificate_base(self):
+        return f"https://{self.c.host}:{self.c.certificate_port}"
 
 
 def _json_body(body):

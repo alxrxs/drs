@@ -10,6 +10,7 @@ from cryptography import x509
 from cryptography.hazmat.primitives import serialization
 
 from . import config as cfg
+from .clientcert import CertificateFactor
 from .directory import Directory
 from .http import Kerberos, serve
 from .keycloak import Keycloak
@@ -30,7 +31,8 @@ def main():
     keycloak = Keycloak(c.keycloak_issuer, c.keycloak_client_id, cfg.read_secret(c.keycloak_client_secret_file),
                         c.keycloak_acr, c.keycloak_guid_claim, c.keycloak_max_age, c.keycloak_ca_file or None)
     sealer = Sealer(base64.b64decode(cfg.read_secret(c.state_key_file)))
-    service = Service(c, directory, issuer, signer, signing_cert, sealer, keycloak)
+    certificate = CertificateFactor(c.certificate_ca_file) if c.certificate_port else None
+    service = Service(c, directory, issuer, signer, signing_cert, sealer, keycloak, certificate)
     serve(c, service, Kerberos(c.keytab, c.host))
 
 

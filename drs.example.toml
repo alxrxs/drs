@@ -43,3 +43,14 @@ guid_claim = "ad_object_guid"
 max_age = 120
 # The CA for Keycloak's own TLS certificate; omit to use the system trust store.
 # ca_file = "/etc/drs/keycloak-ca.pem"
+
+[certificate]
+# The certificate second factor, as AD FS asks for it on its port 49443: the
+# Hello window is sent to this port, where a user certificate from one of the
+# CAs below, naming the enrolling user in its UPN and not revoked (HTTP CRL
+# distribution points, base and delta), passes without Keycloak. A PC that
+# presents none, or one that fails a check, goes on to Keycloak. Leave the
+# section out for Keycloak only.
+port = 49443
+# PEM bundle: the issuing CA(s) of the user certificates (and their roots).
+ca_file = "/etc/drs/user-ca.pem"
