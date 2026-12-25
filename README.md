@@ -79,6 +79,8 @@ sudo runuser -u drs -- python3 /opt/drs/deploy/check-directory.py /etc/drs/examp
 
 **The certificate factor** is the `[certificate]` section: drs then also listens on port 49443. A user certificate passes when it chains to the configured CA, is for client authentication, names the enrolling user in its UPN (as AD CS user certificates do) and is not revoked according to the CA's HTTP CRLs, base and delta; anything else, an unreachable CRL included, falls back to Keycloak. Leave the section out for Keycloak only.
 
+**Renewing the TLS certificate:** replace the two files and run `systemctl reload drs@example`; no connection is dropped.
+
 **4. Turn it on for your PCs**, by Group Policy: *Use Windows Hello for Business* on, *Use a hardware security device* on, certificate trust and cloud trust off (that makes it key trust), and *Register domain joined computers as devices* on. Point the DNS name at drs. At the next sign-in, PCs register and users are asked to set up Hello.
 
 ## Replacing an existing AD FS

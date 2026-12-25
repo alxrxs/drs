@@ -11,6 +11,8 @@ Group=drs
 WorkingDirectory=/opt/drs
 # One instance per domain: /etc/drs/<instance>.toml.
 ExecStart=/usr/bin/python3 -m drs /etc/drs/%i.toml
+# A renewed TLS certificate, without dropping a connection.
+ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=2
 

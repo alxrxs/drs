@@ -1,11 +1,12 @@
-"""drs's HTTP front: TLS (with an optional client certificate, which only a
-device DELETE uses), the AD FS paths Windows clients call, Kerberos for the
-domain-join token, and one structured log line per request. Logged paths drop
+"""drs's HTTP front: TLS (and the certificate listener, which asks for the
+user's), the AD FS paths Windows clients call, Kerberos for the domain-join
+token, and one structured log line per request. Logged paths drop
 the query string, which can carry codes; no header or body is ever logged."""
 import base64
 import importlib.resources
 import json
 import logging
+import signal
 import ssl
 import sys
 import threading
@@ -20,6 +21,7 @@ from .service import Refused
 
 log = logging.getLogger("drs")
 MAX_BODY = 64 * 1024
+CLIENT_TIMEOUT = 30  # seconds a client may stay silent, handshake included
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -211,7 +213,32 @@ class CertificateHandler(Handler):
 
 
 class Server(ThreadingHTTPServer):
+    """HTTPS, with each handshake in its connection's own thread: a client that
+    connects and says nothing holds that thread until CLIENT_TIMEOUT, never the
+    listener."""
     daemon_threads = True
+
+    def __init__(self, address, handler, config, client_ca=None):
+        super().__init__(address, handler)
+        self._cert = (config.tls_cert, config.tls_key)
+        self.tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        self.tls.minimum_version = ssl.TLSVersion.TLSv1_2
+        self.reload_certificate()
+        if client_ca:
+            self.tls.verify_mode = ssl.CERT_OPTIONAL
+            self.tls.load_verify_locations(client_ca)
+
+    def reload_certificate(self):
+        """The TLS certificate and key, read again: new connections get them."""
+        self.tls.load_cert_chain(*self._cert)
+
+    def finish_request(self, request, client_address):
+        request.settimeout(CLIENT_TIMEOUT)
+        connection = self.tls.wrap_socket(request, server_side=True)
+        try:
+            super().finish_request(connection, client_address)
+        finally:
+            self.shutdown_request(connection)
 
     def handle_error(self, request, client_address):
         """A client that drops the connection (a keep-alive closed, a failed
@@ -223,37 +250,30 @@ class Server(ThreadingHTTPServer):
             super().handle_error(request, client_address)
 
 
-def _tls(config):
-    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
-    ctx.load_cert_chain(config.tls_cert, config.tls_key)
-    return ctx
-
-
 def certificate_server(config):
     """The certificate listener, on its own port as AD FS's 49443: only the
     Hello web view comes here. A client certificate is asked for, not required,
     so a PC without one still reaches the Keycloak fallback; one the TLS layer
     cannot verify (another CA's, expired) ends the handshake, as at AD FS."""
-    ctx = _tls(config)
-    ctx.verify_mode = ssl.CERT_OPTIONAL
-    ctx.load_verify_locations(config.certificate_ca_file)
-    server = Server((config.listen, config.certificate_port), CertificateHandler)
-    server.socket = ctx.wrap_socket(server.socket, server_side=True)
-    return server
+    return Server((config.listen, config.certificate_port), CertificateHandler, config, config.certificate_ca_file)
 
 
 def serve(config, service, kerberos):
     Handler.service, Handler.kerberos = service, kerberos
-    if config.certificate_port:
-        threading.Thread(target=certificate_server(config).serve_forever, daemon=True).start()
-        log.info("event=start port=%d role=certificate", config.certificate_port)
-    httpd = Server((config.listen, config.port), Handler)
-    ctx = _tls(config)
     # Never ask for a client certificate here: Windows' registration client
     # aborts any handshake that does (WinHTTP 0x80072f0c, CLIENT_AUTH_CERT_NEEDED).
     # So DELETE, which proves the device by its certificate, is refused here.
-    ctx.verify_mode = ssl.CERT_NONE
-    httpd.socket = ctx.wrap_socket(httpd.socket, server_side=True)
+    httpd = Server((config.listen, config.port), Handler, config)
+    servers = [httpd]
+    if config.certificate_port:
+        servers.append(certificate_server(config))
+        threading.Thread(target=servers[1].serve_forever, daemon=True).start()
+        log.info("event=start port=%d role=certificate", config.certificate_port)
+
+    def reload(*_):
+        for server in servers:
+            server.reload_certificate()
+        log.info("event=reload certificate=%s", config.tls_cert)
+    signal.signal(signal.SIGHUP, reload)
     log.info("event=start host=%s port=%d resource=%s", config.host, config.port, config.resource)
     httpd.serve_forever()

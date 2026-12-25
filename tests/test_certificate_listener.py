@@ -3,6 +3,7 @@ without requiring one, hands a presented one to the service, and still serves a
 client that presents none (the Keycloak fallback)."""
 import datetime
 import http.client
+import socket
 import ssl
 import threading
 import types
@@ -16,6 +17,7 @@ from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 from drs import http as drs_http
 
 NOW = datetime.datetime.now(datetime.timezone.utc)
+listener_ca = {}
 
 
 def _cert(subject, issuer, key, sign_key, eku=None, san=None, ca=False):
@@ -72,6 +74,7 @@ def listener(tmp_path):
     recorder = Recorder()
     drs_http.Handler.service = recorder
     server = drs_http.certificate_server(config)
+    listener_ca.update(key=ca_key, server=server)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     yield server.server_address[1], config.certificate_ca_file, _write(tmp_path / "user.pem", user, user_key), user, recorder
     server.shutdown()
@@ -107,3 +110,28 @@ def test_only_the_certificate_step_is_served_there(listener):
     conn = http.client.HTTPSConnection("localhost", port, context=ctx, timeout=10)
     conn.request("GET", "/enrollmentserver/contract")
     assert conn.getresponse().status == 404
+
+
+def test_a_client_that_never_finishes_its_handshake_blocks_nobody(listener):
+    port, ca_file, _, _, _ = listener
+    with socket.create_connection(("127.0.0.1", port)):
+        status, _, _ = _get(port, ca_file)
+    assert status == 302
+
+
+def test_a_renewed_certificate_is_served_after_a_reload(listener, tmp_path):
+    port, ca_file, _, _, _ = listener
+    def served():
+        with socket.create_connection(("127.0.0.1", port)) as raw, \
+                ssl.create_default_context(cafile=ca_file).wrap_socket(raw, server_hostname="localhost") as tls:
+            return tls.getpeercert(binary_form=True)
+    before = served()
+    pem = tmp_path / "srv.pem"
+    ca_key = listener_ca["key"]
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    name = lambda cn: x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, cn)])  # noqa: E731
+    _write(pem, _cert(name("localhost"), name("Lab Issuing CA"), key, ca_key, eku=ExtendedKeyUsageOID.SERVER_AUTH,
+                      san=[x509.DNSName("localhost")]), key)
+    assert served() == before
+    listener_ca["server"].reload_certificate()
+    assert served() != before
