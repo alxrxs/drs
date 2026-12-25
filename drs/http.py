@@ -7,6 +7,7 @@ import importlib.resources
 import json
 import logging
 import signal
+import socket
 import ssl
 import sys
 import threading
@@ -217,8 +218,10 @@ class Server(ThreadingHTTPServer):
     connects and says nothing holds that thread until CLIENT_TIMEOUT, never the
     listener."""
     daemon_threads = True
+    request_queue_size = 128
 
     def __init__(self, address, handler, config, client_ca=None):
+        self.address_family = socket.AF_INET6 if ":" in address[0] else socket.AF_INET
         super().__init__(address, handler)
         self._cert = (config.tls_cert, config.tls_key)
         self.tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -227,6 +230,11 @@ class Server(ThreadingHTTPServer):
         if client_ca:
             self.tls.verify_mode = ssl.CERT_OPTIONAL
             self.tls.load_verify_locations(client_ca)
+
+    def server_bind(self):
+        if self.address_family == socket.AF_INET6:  # "::" serves IPv4 too
+            self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+        super().server_bind()
 
     def reload_certificate(self):
         """The TLS certificate and key, read again: new connections get them."""

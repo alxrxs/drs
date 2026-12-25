@@ -135,3 +135,18 @@ def test_a_renewed_certificate_is_served_after_a_reload(listener, tmp_path):
     assert served() == before
     listener_ca["server"].reload_certificate()
     assert served() != before
+
+
+def test_the_ipv6_wildcard_serves_both_families(tmp_path, listener):
+    """The example configuration's listen = "::"."""
+    _, ca_file, _, _, _ = listener
+    pem = str(tmp_path / "srv.pem")
+    server = drs_http.Server(("::", 0), drs_http.CertificateHandler, types.SimpleNamespace(tls_cert=pem, tls_key=pem))
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        for address in ("127.0.0.1", "::1"):
+            with socket.create_connection((address, server.server_address[1]), timeout=5) as raw, \
+                    ssl.create_default_context(cafile=ca_file).wrap_socket(raw, server_hostname="localhost") as tls:
+                assert tls.version()
+    finally:
+        server.shutdown()
