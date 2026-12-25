@@ -5,7 +5,7 @@ import ldap3
 from cryptography.hazmat.primitives.asymmetric import rsa
 from roadtools.roadlib.deviceauth import DeviceAuthentication
 
-from drs import keycred
+from drs import directory, keycred
 from drs.directory import Directory, KeyCredential, Principal
 
 DN = "CN=hello1,OU=People,DC=lab,DC=test"
@@ -37,3 +37,28 @@ def test_a_new_key_replaces_that_devices_earlier_one_only():
     keys = _keys(conn)
     assert sorted(k.device_id for k in keys) == sorted([pc_a, pc_b])
     assert next(k for k in keys if k.device_id == pc_a).material == new_material
+
+
+def test_a_dead_controller_is_skipped_for_a_while(monkeypatch):
+    """A rebooting DC costs one request its connect timeout, not every request."""
+    tried = []
+
+    class Connection:
+        def __init__(self, server, *args, **kwargs):
+            tried.append(server.host)
+            if server.host == "dc1.lab.test":
+                raise ldap3.core.exceptions.LDAPSocketOpenError("down")
+
+        def unbind(self):
+            pass
+
+    monkeypatch.setattr(directory.ldap3, "Connection", Connection)
+    d = directory.Directory("ldaps://dc1.lab.test,ldaps://dc2.lab.test", "CN=svc", "pw", "DC=lab,DC=test", "CN=R")
+    for _ in range(2):
+        with d.session():
+            pass
+    assert tried == ["dc1.lab.test", "dc2.lab.test", "dc2.lab.test"]
+    monkeypatch.setattr(directory.time, "monotonic", lambda: 1e9)
+    with d.session():
+        pass
+    assert tried[3:] == ["dc1.lab.test", "dc2.lab.test"]

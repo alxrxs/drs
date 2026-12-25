@@ -4,6 +4,7 @@ take the same code."""
 import contextlib
 import datetime
 import ssl
+import time
 import uuid
 from dataclasses import dataclass
 
@@ -11,6 +12,11 @@ import ldap3
 from ldap3.utils.conv import escape_filter_chars
 
 from . import keycred
+
+# Seconds a controller that did not answer is tried last.
+RETRY_AFTER = 60
+UNREACHABLE = (ldap3.core.exceptions.LDAPSocketOpenError, ldap3.core.exceptions.LDAPSocketReceiveError,
+               ldap3.core.exceptions.LDAPSessionTerminatedByServerError)
 
 DEVICE_ATTRS = ["msDS-DeviceID", "altSecurityIdentities", "msDS-KeyCredentialLink", "msDS-IsEnabled"]
 
@@ -65,17 +71,26 @@ class Directory:
         tls = ldap3.Tls(validate=ssl.CERT_REQUIRED, ca_certs_file=ca_file, version=ssl.PROTOCOL_TLS_CLIENT)
         self.servers = [ldap3.Server(u.strip(), use_ssl=True, tls=tls, get_info=ldap3.NONE, connect_timeout=5)
                         for u in uri.split(",")]
+        self._down = {}  # host -> when it goes back to its place in the order
         self.bind_dn, self.password = bind_dn, password
         self.base_dn, self.devices_dn = base_dn, devices_dn
         self.domain = ".".join(p.split("=", 1)[1] for p in base_dn.split(",")).upper()
 
-    def _pool(self):
-        return ldap3.ServerPool(self.servers, ldap3.FIRST, active=True, exhaust=False)
+    def _bind(self, dn, password):
+        """A connection bound as `dn`, to the first controller that answers in the
+        configured order. One that does not is tried last for RETRY_AFTER."""
+        now, error = time.monotonic(), None
+        for server in sorted(self.servers, key=lambda s: self._down.get(s.host, 0) > now):
+            try:
+                return ldap3.Connection(server, dn, password, auto_bind=True, raise_exceptions=True,
+                                        receive_timeout=15)
+            except UNREACHABLE as e:
+                self._down[server.host], error = now + RETRY_AFTER, e
+        raise error
 
     @contextlib.contextmanager
     def session(self):
-        conn = ldap3.Connection(self._pool(), self.bind_dn, self.password, auto_bind=True,
-                                raise_exceptions=True, receive_timeout=15)
+        conn = self._bind(self.bind_dn, self.password)
         try:
             yield conn
         finally:
@@ -227,8 +242,7 @@ class Directory:
         if not password:
             return False
         try:
-            ldap3.Connection(self._pool(), user_dn, password, auto_bind=True, raise_exceptions=True,
-                             receive_timeout=15).unbind()
+            self._bind(user_dn, password).unbind()
             return True
         except ldap3.core.exceptions.LDAPBindError:
             return False
